@@ -1,0 +1,5 @@
+{
+  "name": "claude-fold-work",
+  "owner": { "name": "Tylerye" },
+  "plugins": [{ "name": "fold-work", "source": "./" }]
+}

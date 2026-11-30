@@ -4,7 +4,7 @@ import type { EngineInterface, Register, RenderInput } from 'claude-code'
 import type { FoldTurn } from '../types'
 
 // Сменить тег, если поля FoldTurn поменяются: старое значение переживает перезагрузку.
-const turns = atom({ plugin: 'fold-work', key: 'turns' } as const, [], { shape: 'turns-2' })
+const turns = atom({ plugin: 'fold-work', key: 'turns' } as const, [], { shape: 'turns-5' })
 const open = atom({ plugin: 'fold-work', key: 'open' } as const, [], { shape: 'open-1' })
 
 /** Эти вызовы никогда не прячем. */
@@ -18,15 +18,20 @@ const KEEP = new Set([
 
 const MAX_TURNS = 40
 
-/** Что делать со строкой: оставить, заголовок, пусто, заголовок над строкой. */
+/** Что делать со строкой: оставить, кнопка, пусто, кнопка над строкой. */
 type Fold = 'pass' | 'header' | 'empty' | 'open-header'
 
 /**
  * tool_use_id вызовов, которые desktop собрал в свою сводку («Выполнено N команд ›»).
- * Сводку мод скрыть не может, поэтому ее вызовы не трогает, а кнопку «Ход работы»
- * ставит на первую строку вне сводок.
+ * Сводку мод скрыть не может. Ее вызовы он не трогает, иначе сводка раскрывается в пустоту.
  */
 const grouped = new Set<string>()
+
+/** Номер текущего шага главного хода (turn.step). */
+let stepIndex = -1
+
+/** Ответ API (id без суффикса -tN) → ход и шаг, к которым он относится. */
+const msgStep = new Map<string, { turn: string; step: number }>()
 
 function norm(text: string) {
   return text.replace(/\s+/g, ' ').trim()
@@ -44,15 +49,18 @@ function patch(list: readonly FoldTurn[], id: string, fn: (t: FoldTurn) => FoldT
   return list.map(t => (t.id === id ? fn(t) : t))
 }
 
-/** Ключ строки, на месте которой рисуется кнопка «Ход работы». */
+/** Ключ первой строки хода: на ее месте рисуется кнопка «Ход работы». */
 function anchor(turn: FoldTurn) {
-  return turn.order.find(k => !(k.startsWith('tool:') && grouped.has(k.slice(5)))) ?? null
+  return turn.order[0] ?? null
+}
+
+async function isOpenTurn($: EngineInterface, turn: FoldTurn) {
+  return (await read($, open)).includes(turn.id)
 }
 
 async function decide($: EngineInterface, turn: FoldTurn | undefined, isFirst: boolean): Promise<Fold> {
   if (!turn || !turn.isDone) return 'pass'
-  const isOpen = (await read($, open)).includes(turn.id)
-  if (isOpen) return isFirst ? 'open-header' : 'pass'
+  if (await isOpenTurn($, turn)) return isFirst ? 'open-header' : 'pass'
   return isFirst ? 'header' : 'empty'
 }
 
@@ -94,7 +102,7 @@ function byTool(list: readonly FoldTurn[], id: string) {
 export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
-    const turn: FoldTurn = { id: e.turnId, isDone: false, tools: [], texts: [], order: [] }
+    const turn: FoldTurn = { id: e.turnId, isDone: false, tools: [], texts: [], order: [], finalStep: null }
     await update($, turns, list =>
       [...list.filter(t => t.id !== e.turnId), turn].slice(-MAX_TURNS),
     )
@@ -106,6 +114,7 @@ export const register: Register = on => {
   on('turn.step', async function* ($, e, next) {
     if (e.agentId !== undefined) return yield* next(e)
     const turnId = e.turnId
+    stepIndex = e.index
     const pending = new Map<number, string>()
     let hasTool = false
 
@@ -136,6 +145,11 @@ export const register: Register = on => {
       if (step.done) {
         // Текст после вызовов в том же шаге — тоже промежуточный
         if (hasTool) await flush()
+        // Шаг без вызовов — финальный ответ хода
+        else {
+          const index = e.index
+          await update($, turns, list => patch(list, turnId, t => ({ ...t, finalStep: index })))
+        }
         return step.value
       }
       const chunk = step.value
@@ -159,7 +173,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
     if (e.props.isExpanded) return next(e)
     const id = e.props.tool_use_id
-    // Вызов внутри сводки desktop: показываем как есть, иначе сводка раскрывается в пустоту
+    // Вызов внутри сводки desktop: показываем как есть
     if (grouped.has(id)) return next(e)
     const turn = byTool(await read($, turns), id)
     const how = await decide($, turn, !!turn && anchor(turn) === `tool:${id}`)
@@ -184,28 +198,55 @@ export const register: Register = on => {
     return hidden($, e)
   })
 
-  // Desktop рисует свою сводку «Выполнено N команд ›» сам, хук ее не заменяет.
-  // Мод только запоминает ее вызовы, чтобы не прятать их и не ставить на них кнопку.
+  // Desktop рисует свою сводку «Выполнено N команд ›» сам, дерево хука встает под ней.
+  // Если ход начался со сводки, кнопка «Ход работы» встает сюда.
   on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
-    let isNew = false
+    const ids: string[] = []
     for (const call of e.props.calls) {
-      const id = call.tool_use_id
-      if (id !== undefined && !grouped.has(id)) {
-        grouped.add(id)
-        isNew = true
+      if (call.tool_use_id !== undefined) {
+        grouped.add(call.tool_use_id)
+        ids.push(call.tool_use_id)
       }
     }
-    // Кнопка могла стоять на вызове из этой сводки: перерисовать, чтобы она переехала
-    if (isNew) $.ui.invalidate('ui.render')
-    return next(e)
+    if (e.props.isExpanded || e.props.isActive || ids.length === 0) return next(e)
+    const list = await read($, turns)
+    const turn = list.find(t => ids.some(id => t.tools.includes(id)))
+    if (!turn || !turn.isDone) return next(e)
+    const key = anchor(turn)
+    if (!key || !ids.some(id => key === `tool:${id}`)) return next(e)
+    return header($, e, turn, await isOpenTurn($, turn))
   })
 
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
-    if (e.props.isSummary) return next(e)
+    const list = await read($, turns)
     const text = norm(e.props.text)
-    if (!text) return next(e)
-    const turn = (await read($, turns)).find(t => t.texts.includes(text))
-    const how = await decide($, turn, !!turn && anchor(turn) === `text:${text}`)
+    // requestId блока: `<id ответа API>-t<номер блока>`. Все блоки одного ответа = один шаг хода.
+    const msg = e.requestId.replace(/-t\d+$/, '')
+    let seen = msgStep.get(msg)
+    const running = list[list.length - 1]
+    if (!seen && running && !running.isDone && stepIndex >= 0) {
+      // Первая отрисовка ответа во время хода: запоминаем, к какому шагу он относится.
+      // Desktop потом может заменить текст своим пересказом, а id останется тем же.
+      // Писать $.state во время отрисовки нельзя, поэтому это память модуля.
+      seen = { turn: running.id, step: stepIndex }
+      msgStep.set(msg, seen)
+    }
+    let turn: FoldTurn | undefined
+    let isFirst = false
+    if (seen) {
+      const at = seen
+      turn = list.find(t => t.id === at.turn)
+      // Идущий ход и финальный ответ не прячем
+      if (!turn || !turn.isDone || at.step === turn.finalStep) return next(e)
+      let first = Infinity
+      for (const s of msgStep.values()) if (s.turn === at.turn) first = Math.min(first, s.step)
+      isFirst = !!turn.order[0]?.startsWith('text:') && at.step === first && /-t0$/.test(e.requestId)
+    } else if (text && !e.props.isSummary) {
+      // Ход записан до запоминания шагов: ищем по тексту
+      turn = list.find(t => t.texts.includes(text))
+      isFirst = !!turn && anchor(turn) === `text:${text}`
+    }
+    const how = await decide($, turn, isFirst)
     if (how === 'pass' || !turn) return next(e)
     const { Box } = $.ui.resolve(e)
     if (how === 'empty') return hidden($, e)

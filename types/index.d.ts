@@ -8,6 +8,8 @@ export type FoldTurn = {
   texts: string[]
   /** Все свертываемые строки по порядку: `tool:<id>` или `text:<текст>` */
   order: string[]
+  /** Номер шага с финальным ответом (шаг без вызовов) */
+  finalStep: number | null
 }
 
 declare module 'claude-code' {

@@ -36,7 +36,8 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 
 ## Known limits
 
-- **Desktop summary rows.** When several calls run back to back, the desktop app draws its own summary row (`Ran 2 commands ›`). A mod cannot hide or replace it, so it stays under the fold line; its calls are left untouched so it still unfolds normally.
+- **Desktop summary rows.** When several calls run back to back, the desktop app draws its own summary row (`Ran 2 commands ›`). A mod cannot hide or replace it, so it stays visible; its calls are left untouched so it still unfolds normally.
+- The desktop app's own paraphrase of intermediate text is folded too, but only for turns that ran after the mod loaded (it is matched by message id while the turn runs).
 - **Spacing.** The desktop app keeps its own margin around every transcript row, so hidden rows leave a small gap under the fold line.
 - Thinking blocks have no render hook and are not folded.
 - Turns from before the mod loaded, or before a `--resume`, are not folded.

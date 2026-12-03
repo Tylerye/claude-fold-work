@@ -10,6 +10,8 @@ export type FoldTurn = {
   order: string[]
   /** Номер шага с финальным ответом (шаг без вызовов) */
   finalStep: number | null
+  /** Нормализованные блоки финального ответа */
+  answer?: string[]
 }
 
 declare module 'claude-code' {

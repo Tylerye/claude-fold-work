@@ -23,7 +23,7 @@ type Fold = 'pass' | 'header' | 'empty' | 'open-header'
 
 /**
  * tool_use_id вызовов, которые desktop собрал в свою сводку («Выполнено N команд ›»).
- * Сводку мод скрыть не может. Ее вызовы он не трогает, иначе сводка раскрывается в пустоту.
+ * Строки этих вызовов не трогаем: в свернутом ходе мод заменяет саму сводку.
  */
 const grouped = new Set<string>()
 
@@ -59,7 +59,8 @@ async function isOpenTurn($: EngineInterface, turn: FoldTurn) {
 }
 
 async function decide($: EngineInterface, turn: FoldTurn | undefined, isFirst: boolean): Promise<Fold> {
-  if (!turn || !turn.isDone) return 'pass'
+  // Без вызовов кнопку ставить некуда, поэтому ничего не прячем
+  if (!turn || !turn.isDone || turn.tools.length === 0) return 'pass'
   if (await isOpenTurn($, turn)) return isFirst ? 'open-header' : 'pass'
   return isFirst ? 'header' : 'empty'
 }
@@ -117,18 +118,23 @@ export const register: Register = on => {
     stepIndex = e.index
     const pending = new Map<number, string>()
     let hasTool = false
+    // Пересказы между вызовами приходят блоками thinking, desktop рисует их с isSummary
+    const thoughts = new Map<number, string>()
 
     async function flush(callId?: string) {
       const texts = [...pending.values()].map(norm).filter(Boolean)
       pending.clear()
-      if (texts.length === 0 && !callId) return
+      const hidden = [...thoughts.values()].map(norm).filter(Boolean)
+      thoughts.clear()
+      if (texts.length === 0 && hidden.length === 0 && !callId) return
       try {
         await update($, turns, list =>
           patch(list, turnId, t => {
             const keys = [...texts.map(x => `text:${x}`), ...(callId ? [`tool:${callId}`] : [])]
             return {
               ...t,
-              texts: [...t.texts, ...texts],
+              // thinking не идет в order: не каждый такой блок рисуется, кнопке там не место
+              texts: [...t.texts, ...texts, ...hidden],
               tools: callId ? [...t.tools, callId] : t.tools,
               order: [...t.order, ...keys],
             }
@@ -147,14 +153,20 @@ export const register: Register = on => {
         if (hasTool) await flush()
         // Шаг без вызовов — финальный ответ хода
         else {
+          // Текст остается ответом, а пересказы этого шага прячем
+          const answer = [...pending.values()].map(norm).filter(Boolean)
+          pending.clear()
+          await flush()
           const index = e.index
-          await update($, turns, list => patch(list, turnId, t => ({ ...t, finalStep: index })))
+          await update($, turns, list => patch(list, turnId, t => ({ ...t, finalStep: index, answer })))
         }
         return step.value
       }
       const chunk = step.value
       if (chunk.kind === 'text') {
         pending.set(chunk.index, (pending.get(chunk.index) ?? '') + chunk.text)
+      } else if (chunk.kind === 'thinking') {
+        thoughts.set(chunk.index, (thoughts.get(chunk.index) ?? '') + chunk.text)
       } else if (chunk.kind === 'tool') {
         hasTool = true
         await flush(KEEP.has(chunk.name) ? undefined : chunk.id)
@@ -198,8 +210,7 @@ export const register: Register = on => {
     return hidden($, e)
   })
 
-  // Desktop рисует свою сводку «Выполнено N команд ›» сам, дерево хука встает под ней.
-  // Если ход начался со сводки, кнопка «Ход работы» встает сюда.
+  // Сводка «Выполнено N команд ›». Если ход начался с нее, кнопка «Ход работы» встает сюда.
   on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
     const ids: string[] = []
     for (const call of e.props.calls) {
@@ -213,8 +224,12 @@ export const register: Register = on => {
     const turn = list.find(t => ids.some(id => t.tools.includes(id)))
     if (!turn || !turn.isDone) return next(e)
     const key = anchor(turn)
-    if (!key || !ids.some(id => key === `tool:${id}`)) return next(e)
-    return header($, e, turn, await isOpenTurn($, turn))
+    const isOpen = await isOpenTurn($, turn)
+    if (key && ids.some(id => key === `tool:${id}`)) return header($, e, turn, isOpen)
+    // Сводку в середине свернутого хода заменяем пустотой. Группу с чужими вызовами
+    // (план, вопрос, файл пользователю) не трогаем.
+    if (isOpen || !ids.every(id => turn.tools.includes(id))) return next(e)
+    return hidden($, e)
   })
 
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
@@ -237,11 +252,16 @@ export const register: Register = on => {
       const at = seen
       turn = list.find(t => t.id === at.turn)
       // Идущий ход и финальный ответ не прячем
-      if (!turn || !turn.isDone || at.step === turn.finalStep) return next(e)
+      if (!turn || !turn.isDone) return next(e)
+      // Пересказ последнего абзаца может впервые отрисоваться уже на финальном шаге.
+      // Поэтому на этом шаге оставляем только то, что совпадает с текстом ответа.
+      const isAnswer = !turn.answer?.length || turn.answer.some(a => a.includes(text))
+      if (at.step === turn.finalStep && !e.props.isSummary && isAnswer) return next(e)
       let first = Infinity
       for (const s of msgStep.values()) if (s.turn === at.turn) first = Math.min(first, s.step)
       isFirst = !!turn.order[0]?.startsWith('text:') && at.step === first && /-t0$/.test(e.requestId)
-    } else if (text && !e.props.isSummary) {
+    }
+    if (!turn && text) {
       // Ход записан до запоминания шагов: ищем по тексту
       turn = list.find(t => t.texts.includes(text))
       isFirst = !!turn && anchor(turn) === `text:${text}`
